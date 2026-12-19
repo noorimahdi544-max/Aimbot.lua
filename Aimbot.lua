@@ -13,7 +13,6 @@ local Config = {
 		HealthEnabled = true,
 		DistanceEnabled = true,
 		SnaplineEnabled = true,
-		SnaplinePosition = "Bottom", -- "Bottom", "Center", "Top"
 		RainbowEnabled = false,
 		BoxColor = Color3.new(1, 0, 0),
 		DistanceColor = Color3.new(1, 1, 1),
@@ -23,14 +22,17 @@ local Config = {
 		FOV = 70,
 		MaxDistance = 200,
 		ShowFOV = false,
-		TargetPart = "HumanoidRootPart"
+		TargetPart = "HumanoidRootPart",
+		FOVPosition = nil -- Will be set to screen center by default
 	}
 }
 
 local ESP_Cache = {}
 local RainbowHue = 0
+local FOVOffset = Vector2.new(0, 0) -- Offset for FOV circle positioning
+local IsDraggingFOV = false
 
--- FIX: WorldToScreenPoint matches the Drawing API exactly (no more offset)
+-- Convert world position to screen position
 local function toScreen(position)
 	local success, result = pcall(function()
 		return Camera:WorldToScreenPoint(position)
@@ -41,17 +43,19 @@ local function toScreen(position)
 	return Vector2.new(0, 0), false
 end
 
--- True center of the screen in Drawing coordinates (the white dot)
+-- Get screen center (where the white dot should be)
 local function getScreenCenter()
 	return Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
 end
 
--- On-screen pixel height of a 5-stud tall character
-local function getScreenHeight(distance)
+-- Calculate box dimensions based on distance
+local function getBoxDimensions(distance)
 	if distance <= 0 then distance = 0.1 end
 	local fovRad = math.rad(Camera.FieldOfView)
 	local focal = (Camera.ViewportSize.Y / 2) / math.tan(fovRad / 2)
-	return focal * 5 / distance
+	local height = focal * 5 / distance -- 5 studs tall player
+	local width = height * 0.5
+	return width, height
 end
 
 local function CreateESPObjects(player)
@@ -88,58 +92,58 @@ local function UpdateESP()
 			continue
 		end
 
+		-- Get the rendered position of the HumanoidRootPart (center of body)
 		local renderPos = root:GetRenderCFrame().Position
 		local screenPos, onScreen = toScreen(renderPos)
+		
 		if not onScreen then
 			for _, obj in pairs(objects) do obj.Visible = false end
 			continue
 		end
 
 		local distance = (renderPos - Camera.CFrame.Position).Magnitude
-		local height = getScreenHeight(distance)
-		local width = height * 0.5
+		local width, height = getBoxDimensions(distance)
 
-		-- Box (now perfectly on the body)
+		-- FIX: The HRP is at the CENTER of the player, so the box should be centered on screenPos
+		-- Box extends half above and half below the HRP position
+		local boxTop = screenPos.Y - height / 2
+		local boxLeft = screenPos.X - width / 2
+
+		-- Box (centered on player body)
 		if Config.ESP.BoxEnabled then
 			objects.Box.Size = Vector2.new(width, height)
-			objects.Box.Position = Vector2.new(screenPos.X - width / 2, screenPos.Y - height / 2)
+			objects.Box.Position = Vector2.new(boxLeft, boxTop)
 			objects.Box.Color = Config.ESP.RainbowEnabled and Color3.fromHSV(RainbowHue, 1, 1) or Config.ESP.BoxColor
 			objects.Box.Visible = true
 		else
 			objects.Box.Visible = false
 		end
 
-		-- Health bar
+		-- Health bar (right side of box)
 		if Config.ESP.HealthEnabled then
 			local hp = humanoid.Health / humanoid.MaxHealth
 			objects.HealthBar.Size = Vector2.new(3, height * hp)
-			objects.HealthBar.Position = Vector2.new(screenPos.X + width / 2 + 2, screenPos.Y - height / 2 + height * (1 - hp))
+			objects.HealthBar.Position = Vector2.new(boxLeft + width + 2, boxTop + height * (1 - hp))
 			objects.HealthBar.Color = Color3.new(1 - hp, hp, 0)
 			objects.HealthBar.Visible = true
 		else
 			objects.HealthBar.Visible = false
 		end
 
-		-- Studs
+		-- Studs (below the box)
 		if Config.ESP.DistanceEnabled then
 			objects.Distance.Text = math.floor(distance) .. " studs"
-			objects.Distance.Position = Vector2.new(screenPos.X, screenPos.Y + height / 2 + 12)
+			objects.Distance.Position = Vector2.new(screenPos.X, boxTop + height + 12)
 			objects.Distance.Color = Config.ESP.DistanceColor
 			objects.Distance.Visible = true
 		else
 			objects.Distance.Visible = false
 		end
 
-		-- Snapline to bottom-middle
+		-- Snapline (from bottom of box to bottom-center of screen)
 		if Config.ESP.SnaplineEnabled then
-			objects.Snapline.From = Vector2.new(screenPos.X, screenPos.Y + height / 2)
-			if Config.ESP.SnaplinePosition == "Top" then
-				objects.Snapline.To = Vector2.new(Camera.ViewportSize.X / 2, 0)
-			elseif Config.ESP.SnaplinePosition == "Center" then
-				objects.Snapline.To = getScreenCenter()
-			else
-				objects.Snapline.To = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
-			end
+			objects.Snapline.From = Vector2.new(screenPos.X, boxTop + height) -- Bottom of box (player's feet)
+			objects.Snapline.To = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y) -- Bottom-center of screen
 			objects.Snapline.Color = Config.ESP.RainbowEnabled and Color3.fromHSV(RainbowHue, 1, 1) or Config.ESP.BoxColor
 			objects.Snapline.Visible = true
 		else
@@ -150,7 +154,7 @@ end
 
 local function GetClosestTarget()
 	local closestTarget, closestDist = nil, math.huge
-	local center = getScreenCenter()
+	local center = getScreenCenter() + FOVOffset -- Apply FOV offset for aimbot too
 	for _, player in pairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer and player.Character then
 			local part = player.Character:FindFirstChild(Config.Aimbot.TargetPart) or player.Character:FindFirstChild("HumanoidRootPart")
@@ -196,8 +200,8 @@ BlackToggleBtn.Draggable = true
 BlackToggleBtn.Parent = ScreenGui
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 350, 0, 400)
-MainFrame.Position = UDim2.new(0.5, -175, 0.5, -200)
+MainFrame.Size = UDim2.new(0, 350, 0, 450)
+MainFrame.Position = UDim2.new(0.5, -175, 0.5, -225)
 MainFrame.BackgroundColor3 = Color3.new(0.1, 0.1, 0.1)
 MainFrame.BorderSizePixel = 0
 MainFrame.Active = true
@@ -219,7 +223,7 @@ local TitleLabel = Instance.new("TextLabel")
 TitleLabel.Size = UDim2.new(1, -40, 1, 0)
 TitleLabel.Position = UDim2.new(0, 10, 0, 0)
 TitleLabel.BackgroundTransparency = 1
-TitleLabel.Text = "Whoamhoam v2.2"
+TitleLabel.Text = "Whoamhoam v2.3"
 TitleLabel.TextColor3 = Color3.new(1, 1, 1)
 TitleLabel.Font = Enum.Font.GothamBold
 TitleLabel.TextSize = 16
@@ -320,9 +324,12 @@ CreateToggle("Rainbow Mode", 185, ESPContent, Config.ESP, "RainbowEnabled")
 CreateToggle("Enable Aimbot", 10, AimbotContent, Config.Aimbot, "Enabled")
 CreateToggle("Show FOV Circle", 45, AimbotContent, Config.Aimbot, "ShowFOV")
 
+-- NEW: Toggle to enable FOV circle dragging
+local MoveFOVToggle = CreateToggle("Move FOV Circle", 80, AimbotContent, {MoveFOV = false}, "MoveFOV")
+
 local FOVLabel = Instance.new("TextLabel")
 FOVLabel.Size = UDim2.new(0.4, 0, 0, 25)
-FOVLabel.Position = UDim2.new(0, 10, 0, 85)
+FOVLabel.Position = UDim2.new(0, 10, 0, 115)
 FOVLabel.BackgroundTransparency = 1
 FOVLabel.Text = "FOV Size:"
 FOVLabel.TextColor3 = Color3.new(1, 1, 1)
@@ -333,7 +340,7 @@ FOVLabel.Parent = AimbotContent
 
 local FOVInput = Instance.new("TextBox")
 FOVInput.Size = UDim2.new(0.5, 0, 0, 25)
-FOVInput.Position = UDim2.new(0.5, -5, 0, 85)
+FOVInput.Position = UDim2.new(0.5, -5, 0, 115)
 FOVInput.BackgroundColor3 = Color3.new(0.18, 0.18, 0.18)
 FOVInput.TextColor3 = Color3.new(1, 1, 1)
 FOVInput.Text = tostring(Config.Aimbot.FOV)
@@ -352,7 +359,7 @@ end)
 
 local DistLabel = Instance.new("TextLabel")
 DistLabel.Size = UDim2.new(0.4, 0, 0, 25)
-DistLabel.Position = UDim2.new(0, 10, 0, 120)
+DistLabel.Position = UDim2.new(0, 10, 0, 150)
 DistLabel.BackgroundTransparency = 1
 DistLabel.Text = "Max Distance:"
 DistLabel.TextColor3 = Color3.new(1, 1, 1)
@@ -363,7 +370,7 @@ DistLabel.Parent = AimbotContent
 
 local DistInput = Instance.new("TextBox")
 DistInput.Size = UDim2.new(0.5, 0, 0, 25)
-DistInput.Position = UDim2.new(0.5, -5, 0, 120)
+DistInput.Position = UDim2.new(0.5, -5, 0, 150)
 DistInput.BackgroundColor3 = Color3.new(0.18, 0.18, 0.18)
 DistInput.TextColor3 = Color3.new(1, 1, 1)
 DistInput.Text = tostring(Config.Aimbot.MaxDistance)
@@ -385,6 +392,38 @@ FOVCircle.Thickness = 1.5
 FOVCircle.NumSides = 60
 FOVCircle.Filled = false
 FOVCircle.Color = Color3.new(1, 1, 1)
+
+-- ==========================================
+-- FOV CIRCLE DRAGGING
+-- ==========================================
+local UserInputService = game:GetService("UserInputService")
+
+-- Make FOV circle draggable when "Move FOV Circle" is enabled
+UserInputService.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		local touchPos = input.Position
+		local fovCenter = getScreenCenter() + FOVOffset
+		local distance = (Vector2.new(touchPos.X, touchPos.Y) - fovCenter).Magnitude
+		
+		if distance <= FOVCircle.Radius and MoveFOVToggle then
+			IsDraggingFOV = true
+		end
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if IsDraggingFOV and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local touchPos = input.Position
+		local center = getScreenCenter()
+		FOVOffset = Vector2.new(touchPos.X - center.X, touchPos.Y - center.Y)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		IsDraggingFOV = false
+	end
+end)
 
 -- ==========================================
 -- EVENTS
@@ -441,7 +480,8 @@ RunService.RenderStepped:Connect(function()
 
 	FOVCircle.Visible = Config.Aimbot.ShowFOV
 	if Config.Aimbot.ShowFOV then
-		FOVCircle.Position = getScreenCenter() -- locked to white dot
+		-- Apply FOV offset so you can move it to your white dot
+		FOVCircle.Position = getScreenCenter() + FOVOffset
 		FOVCircle.Radius = (Config.Aimbot.FOV / 2) * (Camera.ViewportSize.Y / 90)
 		FOVCircle.Color = Config.ESP.RainbowEnabled and Color3.fromHSV(RainbowHue, 1, 1) or Color3.new(1, 1, 1)
 	end
@@ -459,4 +499,4 @@ RunService.RenderStepped:Connect(function()
 	end
 end)
 
-print("✅ Script v2.2 loaded!")
+print("✅ Script v2.3 loaded! Toggle 'Move FOV Circle' then drag the circle to your white dot.")
